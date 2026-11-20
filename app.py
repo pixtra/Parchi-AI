@@ -197,6 +197,10 @@ if THINKING_LEVEL not in {"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}:
     THINKING_LEVEL = "LOW"
 KEY_COOLDOWN_SECONDS = 60
 AUTH_COOLDOWN_SECONDS = 3600
+# 503/504 are transient model-side faults ("high demand", deadline exceeded): they
+# belong to the model, not the key, so park the model briefly and let the ladder
+# fall through to the next rung instead of failing the document outright.
+AVAILABILITY_COOLDOWN_SECONDS = int(_env("AVAILABILITY_COOLDOWN_SECONDS", "15"))
 SUPPORTED_TYPES = ["pdf", "png", "jpg", "jpeg", "txt", "xlsx", "csv"]
 MIME_TYPES = {
     "pdf": "application/pdf",
@@ -1598,6 +1602,11 @@ def classify_error(exc: Exception) -> Optional[int]:
         return KEY_COOLDOWN_SECONDS
     if "API_KEY_INVALID" in text or "PERMISSION_DENIED" in text or "401" in text or "403" in text:
         return AUTH_COOLDOWN_SECONDS
+    if ("UNAVAILABLE" in text or "DEADLINE_EXCEEDED" in text or "INTERNAL" in text
+            or "500" in text or "503" in text or "504" in text):
+        # Server-side transient faults get a short model-scoped cooldown so the pool
+        # loop can move on to the next model instead of re-walking a busy one.
+        return AVAILABILITY_COOLDOWN_SECONDS
     return None
 
 
@@ -1868,7 +1877,14 @@ def pack_batches(units: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
 
 def parse_batch_payload(text: str, labels: List[str]) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip(), flags=re.IGNORECASE)
-    payload = json.loads(cleaned)
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError:
+        # One rescue pass: models sometimes leave a trailing comma before } or ],
+        # and strict JSON rejects the whole payload for it. Only commas directly
+        # preceding a closing brace/bracket are removed, and only after strict
+        # parsing already failed, so well-formed payloads are never touched.
+        payload = json.loads(re.sub(r",\s*(?=[}\]])", "", cleaned))
     if not isinstance(payload, dict) or not isinstance(payload.get("documents"), list):
         raise ValueError("response is missing the documents list")
     ids = {f"p{number}": label for number, label in enumerate(labels, start=1)}
@@ -1994,7 +2010,9 @@ def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -
     A key (or key+model) in cooldown is skipped; if every candidate is cooling down,
     wait for the soonest recovery and retry (bounded), so a burst of 429s rotates
     through the pool instead of failing the batch. Invalid keys are parked for an
-    hour; quota errors park a key+model for a minute. Key material is never logged.
+    hour; quota errors park a key+model for a minute; 503/504 park just the model
+    briefly and drop straight to the next model in the ladder. Key material is
+    never logged.
     """
     if genai is None or types is None:
         raise RuntimeError("google-genai is not installed (pip install google-genai).")
@@ -2017,6 +2035,7 @@ def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -
         while True:
             pool_pass += 1
             for model in GEMINI_MODELS:
+                model_busy = False
                 for entry in rotated_keys(keys):
                     masked = entry["masked"]
                     if cooldown_remaining(entry["id"]) > 0:
@@ -2069,6 +2088,12 @@ def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -
                             set_cooldown(entry["id"], cooldown)
                         elif cooldown:
                             set_cooldown(f"{entry['id']}:{model}", cooldown)
+                        if cooldown == AVAILABILITY_COOLDOWN_SECONDS:
+                            # "High demand"/deadline faults are per model, not per key:
+                            # the remaining keys would hit the same wall, so stop here
+                            # and drop straight to the next model in the ladder.
+                            model_busy = True
+                            break
                         continue
                     finally:
                         set_gemini_activity(False)
@@ -2099,6 +2124,10 @@ def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -
                         continue
                     record_key_success(keys, entry["id"])
                     return parsed, f"{masked} · {model}"
+                if model_busy:
+                    # The model is unavailable right now: fall through to the next
+                    # ladder rung instead of sleeping the pool on a dead model.
+                    continue
             # Full pool pass without a usable candidate: if keys are only rate- or
             # quota-limited, wait for the soonest recovery and go around again.
             wait = earliest_cooldown(keys)
