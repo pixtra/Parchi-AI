@@ -45,14 +45,9 @@ class PoolingTests(unittest.TestCase):
                   '"facts":[{"label":"Invoice Number","value":"INV-1",' \
                   '"evidence":"INV-1","confidence_score":90}]}],"cross_references":[]}'
 
-        class Files:
-            def delete(self, name):
-                pass
-
         class Client:
             def __init__(self, fail):
                 self.fail = fail
-                self.files = Files()
                 self.calls = 0
                 self.models = self
 
@@ -64,10 +59,9 @@ class PoolingTests(unittest.TestCase):
 
         clients = {"a": Client(True), "b": Client(False)}
         keys = [dict(id=key, key=key, masked=f"mask-{key}") for key in ("a", "b")]
-        unit = {"label": "doc.pdf", "pages": 1}
+        unit = {"label": "doc.pdf", "data": b"%PDF-1.4 fake", "mime": "application/pdf", "pages": 1}
         with patch.object(app, "GEMINI_MODELS", ["test-model"]), \
-             patch.object(app, "upload_parts", side_effect=lambda entry, batch:
-                          (clients[entry["id"]], [SimpleNamespace(name=entry["id"])])), \
+             patch.object(app, "make_client", side_effect=lambda key: clients[key]), \
              patch.object(app.types, "GenerateContentConfig", side_effect=lambda **kwargs: kwargs), \
              patch.object(app, "cooldown_remaining", return_value=0), \
              patch.object(app, "set_cooldown"):

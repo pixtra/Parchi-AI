@@ -14,7 +14,6 @@ import os
 import re
 import shutil
 import sqlite3
-import tempfile
 import time
 import threading
 import traceback
@@ -1819,53 +1818,6 @@ def pack_batches(units: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
     return batches
 
 
-def delete_handles(client: Any, handles: List[Any]) -> None:
-    for handle in handles:
-        try:
-            client.files.delete(name=handle.name)
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def wait_until_active(client: Any, uploaded: Any, timeout: float = 120.0) -> Any:
-    """Gemini processes uploads asynchronously; a file must reach ACTIVE before it is used."""
-    deadline = time.time() + timeout
-    current = uploaded
-    while True:
-        state_obj = getattr(current, "state", None)
-        if state_obj is None:
-            return current  # SDK did not report a state; nothing to wait for
-        state = str(getattr(state_obj, "name", state_obj)).upper()
-        if state == "ACTIVE":
-            return current
-        if state == "FAILED":
-            raise RuntimeError(f"Gemini could not process the uploaded file {current.name}.")
-        if time.time() > deadline:
-            raise RuntimeError("Gemini took too long to prepare the uploaded file.")
-        time.sleep(2)
-        current = client.files.get(name=current.name)
-
-
-def upload_parts(entry: Dict[str, str], batch: List[Dict[str, Any]]) -> Tuple[Any, List[Any]]:
-    client = make_client(entry["key"])
-    handles: List[Any] = []
-    try:
-        for unit in batch:
-            with tempfile.NamedTemporaryFile(suffix=unit["suffix"], delete=False) as handle:
-                handle.write(unit["data"])
-                temporary = Path(handle.name)
-            try:
-                uploaded = client.files.upload(file=str(temporary), config={"mime_type": unit["mime"]})
-                handles.append(uploaded)  # tracked first so cleanup still deletes it on failure
-                handles[-1] = wait_until_active(client, uploaded)
-            finally:
-                temporary.unlink(missing_ok=True)
-    except Exception:
-        delete_handles(client, handles)
-        raise
-    return client, handles
-
-
 def parse_batch_payload(text: str, labels: List[str]) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip(), flags=re.IGNORECASE)
     payload = json.loads(cleaned)
@@ -2053,6 +2005,9 @@ MAX_POOL_PASSES = 3       # bounded so a genuinely dead pool never loops forever
 def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -> Tuple[Any, str]:
     """Run one batched extraction request against the pooled keys.
 
+    Document bytes are sent inline via types.Part.from_bytes (no File API). Any part
+    at or above MAX_UPLOAD_BYTES (50 MB) is rejected before any request is made.
+
     Order of attempt: models x keys, with keys starting from the round-robin cursor.
     A key (or key+model) in cooldown is skipped; if every candidate is cooling down,
     wait for the soonest recovery and retry (bounded), so a burst of 429s rotates
@@ -2064,10 +2019,17 @@ def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -
     if not keys:
         raise RuntimeError("No valid Gemini API keys are configured.")
 
+    # Reject any part that exceeds the inline size limit before touching the pool.
+    for unit in batch:
+        if len(unit["data"]) > MAX_UPLOAD_BYTES:
+            raise OversizedBatch(
+                f"{unit['label']}: {fmt_size(len(unit['data']))} exceeds the "
+                f"{fmt_size(MAX_UPLOAD_BYTES)} inline limit"
+            )
+
     labels = [unit["label"] for unit in batch]
     errors: List[str] = []
     parse_failure: Optional[str] = None
-    uploads: Dict[str, Tuple[Any, List[Any]]] = {}
     try:
         pool_pass = 0
         while True:
@@ -2081,21 +2043,14 @@ def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -
                     if cooldown_remaining(f"{entry['id']}:{model}") > 0:
                         errors.append(f"{masked} · {model}: cooling down")
                         continue
-                    if entry["id"] not in uploads:
-                        try:
-                            uploads[entry["id"]] = upload_parts(entry, batch)
-                        except Exception as exc:  # noqa: BLE001
-                            errors.append(f"{masked} upload: {scrub(exc, entry['key'])}")
-                            cooldown = classify_error(exc)
-                            if cooldown:
-                                set_cooldown(entry["id"], cooldown)
-                            continue
-                    client, handles = uploads[entry["id"]]
+                    client = make_client(entry["key"])
 
                     contents: List[Any] = []
-                    for number, (unit, handle) in enumerate(zip(batch, handles), start=1):
+                    for number, unit in enumerate(batch, start=1):
                         contents.append(f"=== DOCUMENT: P{number} | {unit['label']} ===")
-                        contents.append(handle)
+                        contents.append(
+                            types.Part.from_bytes(data=unit["data"], mime_type=unit["mime"])
+                        )
                         ocr_context = "\n".join(
                             str(page.get("text") or "") for page in unit.get("pages_slice", [])
                         )
@@ -2194,8 +2149,7 @@ def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -
             )
         raise RuntimeError("; ".join(errors[-6:]) or "every key and model failed")
     finally:
-        for client, handles in uploads.values():
-            delete_handles(client, handles)
+        pass
 
 
 def unit_failed(unit: Dict[str, Any], message: str) -> None:
