@@ -161,6 +161,10 @@ def load_config() -> Dict[str, Any]:
 
 _STARTUP_CONFIG = load_config()
 _MODEL_CONFIG = _STARTUP_CONFIG.get("gemini_models")
+# Ladder order is cost/latency first: flash-lite extracted identical fact counts to
+# the bigger models at ~5x the speed in benchmarks, so it serves most documents.
+# The larger models remain as fallbacks; 3.8-flash is last because it kept returning
+# 503 "high demand" on every pooled key.
 if isinstance(_MODEL_CONFIG, str):
     _MODEL_CONFIG = [part.strip() for part in _MODEL_CONFIG.split(",")]
 GEMINI_MODELS = tuple(
@@ -171,7 +175,7 @@ GEMINI_MODELS = tuple(
         else (
             _MODEL_CONFIG
             if isinstance(_MODEL_CONFIG, list) and any(str(m).strip() for m in _MODEL_CONFIG)
-            else "gemini-3.8-flash,gemini-3.6-flash,gemini-3.1-flash-lite".split(",")
+            else "gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.8-flash".split(",")
         )
     )
     if str(m).strip()
