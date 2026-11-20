@@ -183,6 +183,18 @@ TOKENS_PER_PAGE = int(_env("TOKENS_PER_PAGE", "1500"))
 MAX_BATCH_TOKENS = int(_env("MAX_BATCH_TOKENS", "400000"))
 MAX_PARTS_PER_BATCH = int(_env("MAX_PARTS_PER_BATCH", "12"))
 MAX_UPLOAD_BYTES = int(_env("MAX_UPLOAD_MB", "50")) * 1024 * 1024
+# Images are billed in fixed tiles, so pixel count — not file size — drives both cost
+# and latency. Capping the long edge keeps a 2500x3300 scan inside ~2 tiles instead
+# of ~9, which is the single cheapest latency win on photo/scan dockets.
+MAX_IMAGE_EDGE = int(_env("MAX_IMAGE_EDGE", "1600"))
+IMAGE_JPEG_QUALITY = int(_env("IMAGE_JPEG_QUALITY", "85"))
+# Thinking depth is the largest latency knob on Gemini 3+ models. LOW keeps a
+# one-page docket in seconds; raise it via PARCHI_THINKING_LEVEL if accuracy regresses.
+THINKING_LEVEL = _env("THINKING_LEVEL", "LOW").strip().upper() or "LOW"
+if THINKING_LEVEL not in {"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}:
+    # A typo here would 400 every request, so fall back rather than fail the run.
+    LOG.warning("ignoring unknown PARCHI_THINKING_LEVEL=%r; using LOW", THINKING_LEVEL)
+    THINKING_LEVEL = "LOW"
 KEY_COOLDOWN_SECONDS = 60
 AUTH_COOLDOWN_SECONDS = 3600
 SUPPORTED_TYPES = ["pdf", "png", "jpg", "jpeg", "txt", "xlsx", "csv"]
@@ -1764,6 +1776,41 @@ class MalformedResponse(Exception):
     """Gemini returned a response that could not be parsed as the required JSON."""
 
 
+def downscale_image(data: bytes, mime: str) -> Tuple[bytes, str]:
+    """Shrink a photo/scan to MAX_IMAGE_EDGE before it is sent to the model.
+
+    Gemini bills images in fixed tiles, so one page at 2500x3300 costs several times the
+    input tokens of the same page capped at 1600 px on its long edge. Images already
+    inside the cap are returned byte-for-byte (no re-encode, no quality loss), and a
+    failed resize falls back to the original bytes so extraction can never break on this
+    optimisation. The stored document is untouched; only the request copy shrinks.
+    """
+    if Image is None or not str(mime).startswith("image/"):
+        return data, mime
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            width, height = source.size
+            longest = max(width, height)
+            if longest <= MAX_IMAGE_EDGE:
+                return data, mime
+            scale = MAX_IMAGE_EDGE / float(longest)
+            resized = source.convert("RGB").resize(
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                Image.LANCZOS,
+            )
+        buffer = io.BytesIO()
+        resized.save(buffer, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True)
+    except Exception as exc:  # noqa: BLE001 - never block extraction on an image optimisation
+        LOG.warning("could not downscale an image (%s); sending it at full resolution",
+                    type(exc).__name__)
+        return data, mime
+    smaller = buffer.getvalue()
+    LOG.info("downscaled %dx%d -> %dx%d (%d KB -> %d KB) for extraction",
+             width, height, resized.width, resized.height, len(data) // 1024,
+             len(smaller) // 1024)
+    return smaller, "image/jpeg"
+
+
 def make_units(doc: Dict[str, Any], label: Optional[str] = None) -> List[Dict[str, Any]]:
     if extension_of(doc["filename"]) == "pdf" and fitz is not None:
         parts = split_pdf(doc["data"], CHUNK_PAGES)
@@ -1782,7 +1829,8 @@ def make_units(doc: Dict[str, Any], label: Optional[str] = None) -> List[Dict[st
             for page in doc["pages"]
         ]
     else:
-        part_meta = [(0, doc["page_count"], doc["data"], doc["mime"],
+        blob, mime = downscale_image(doc["data"], doc["mime"])
+        part_meta = [(0, doc["page_count"], blob, mime,
                       "." + extension_of(doc["filename"]), None)]
     units = []
     for start, count, blob, mime, suffix, sheet_name in part_meta:
@@ -1866,7 +1914,6 @@ def parse_batch_payload(text: str, labels: List[str]) -> Tuple[Dict[str, Dict[st
             value = value.strip()
             ambiguity_notes = str(item.get("ambiguity_notes") or "").strip()
             legibility = str(item.get("legibility") or "CLEAR").strip().upper()
-            box_2d = item.get("box_2d")
             evidence = str(item.get("evidence") or "").strip()[:500]
             if ambiguity_notes:
                 evidence = f"{evidence} Ambiguity notes: {ambiguity_notes}".strip()[:500]
@@ -1883,7 +1930,6 @@ def parse_batch_payload(text: str, labels: List[str]) -> Tuple[Dict[str, Dict[st
             fact["_source_label"] = str(item.get("label") or "Unlabelled field").strip()
             fact["_legibility"] = legibility if legibility in {"CLEAR", "BLURRY", "HANDWRITTEN", "MISSING"} else "CLEAR"
             fact["_ambiguity_notes"] = ambiguity_notes
-            fact["_box_2d"] = box_2d
             fact["_page_number_valid"] = page_valid
             bucket["facts"].append(fact)
 
@@ -1908,80 +1954,16 @@ def parse_batch_payload(text: str, labels: List[str]) -> Tuple[Dict[str, Dict[st
     return by_label, references
 
 
-def _token_confidences(response: Any) -> Dict[Tuple[str, str], List[float]]:
-    """Map confidence to fact label/value occurrences, excluding cross-reference values."""
-    try:
-        candidate = response.candidates[0]
-        chosen = candidate.logprobs_result.chosen_candidates
-        tokens = [(item.token, float(item.log_probability)) for item in chosen]
-        serialized = "".join(token for token, _ in tokens)
-        spans = []
-        cursor = 0
-        for token, logprob in tokens:
-            spans.append((cursor, cursor + len(token), logprob))
-            cursor += len(token)
-        objects = []
-        object_starts = []
-        depth = 0
-        quoted = escaped = False
-        for pos, char in enumerate(serialized):
-            if quoted:
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    quoted = False
-                continue
-            if char == '"':
-                quoted = True
-            elif char == "{":
-                object_starts.append(pos)
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if object_starts:
-                    object_start = object_starts.pop()
-                    objects.append((object_start, serialized[object_start:pos + 1]))
-        result: Dict[Tuple[str, str], List[float]] = {}
-        for obj_start, fragment in objects:
-            if "{" in fragment[1:-1]:
-                continue
-            label_match = re.search(r'"label"\s*:\s*("(?:\\.|[^"\\])*")', fragment)
-            value_match = re.search(r'"value"\s*:\s*("(?:\\.|[^"\\])*"|null)', fragment)
-            if not label_match or not value_match:
-                continue
-            try:
-                label = json.loads(label_match.group(1))
-                raw_value = value_match.group(1)
-                value = json.loads(raw_value) if raw_value != "null" else ""
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(label, str) or not isinstance(value, str):
-                continue
-            label, value = label.strip(), value.strip()
-            if raw_value == "null":
-                score = 0.0
-            else:
-                value_start = obj_start + value_match.start(1) + 1
-                value_end = obj_start + value_match.end(1) - 1
-                selected = [prob for left, right, prob in spans
-                            if right > value_start and left < value_end]
-                score = math.exp(sum(selected) / len(selected)) if selected else 0.0
-            result.setdefault((label, value), []).append(score)
-        return result
-    except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
-        return {}
-
-
 def _audit_confidence(
-    model_score: Any, token_probability: Optional[float], value: str,
+    model_score: Any, value: str,
     evidence: str, page_text: Optional[str], legibility: str, ambiguity: str,
 ) -> int:
-    """Combine existing score calibration with token, OCR-agreement, and legibility signals."""
+    """Combine existing score calibration with OCR-agreement and legibility signals.
+
+    Token probabilities are deliberately absent: the models reject the logprob
+    request, so the signal never existed and the parameter only invited a fake one.
+    """
     base = calibrated_confidence(model_score, value, evidence, page_text, "")
-    if token_probability is not None:
-        base = round(base * 0.65 + max(0.0, min(1.0, token_probability)) * 100 * 0.35)
     if page_text and value.strip():
         if normalise(value) in normalise(page_text):
             base += 4
@@ -2061,28 +2043,21 @@ def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -
                     contents.append(BATCH_PROMPT)
                     contents.append(
                         "For every fact, also return legibility as CLEAR, BLURRY, HANDWRITTEN, "
-                        "or MISSING; box_2d as [ymin,xmin,ymax,xmax] normalized 0-1000 "
-                        "(use [] when unavailable); and ambiguity_notes as a short string. "
-                        "Keep the existing documents/facts JSON structure and all existing keys."
+                        "or MISSING; and ambiguity_notes as a short string. Do not return "
+                        "bounding boxes. Keep the existing documents/facts JSON structure and "
+                        "all existing keys."
                     )
                     set_gemini_activity(True, f"Gemini request in progress · {model}")
                     try:
-                        config_args = dict(response_mime_type="application/json", temperature=0.1,
-                                           max_output_tokens=MAX_OUTPUT_TOKENS)
-                        try:
-                            response = client.models.generate_content(
-                                model=model, contents=contents,
-                                config=types.GenerateContentConfig(**config_args,
-                                                                  response_logprobs=True, logprobs=1),
-                            )
-                        except Exception as logprob_exc:
-                            # Older models/endpoints may not support response log probabilities.
-                            LOG.info("Gemini log probabilities unavailable; retrying without them: %s",
-                                     str(logprob_exc)[:200])
-                            response = client.models.generate_content(
-                                model=model, contents=contents,
-                                config=types.GenerateContentConfig(**config_args),
-                            )
+                        response = client.models.generate_content(
+                            model=model, contents=contents,
+                            config=types.GenerateContentConfig(
+                                response_mime_type="application/json",
+                                temperature=0.1,
+                                max_output_tokens=MAX_OUTPUT_TOKENS,
+                                thinking_config=types.ThinkingConfig(thinking_level=THINKING_LEVEL),
+                            ),
+                        )
                     except Exception as exc:  # noqa: BLE001
                         if is_size_error(exc):
                             raise OversizedBatch(scrub(exc, entry["key"]))
@@ -2108,16 +2083,6 @@ def call_gemini_batch(batch: List[Dict[str, Any]], keys: List[Dict[str, str]]) -
                         raise OversizedBatch("response was truncated at the output token limit")
                     try:
                         parsed = parse_batch_payload(response_text, labels)
-                        token_scores = _token_confidences(response)
-                        for unit in batch:
-                            bucket = parsed[0].get(unit["label"])
-                            if not bucket:
-                                continue
-                            for fact in bucket["facts"]:
-                                key = (fact.get("_source_label", ""), fact["value"])
-                                candidates = token_scores.get(key, [])
-                                if candidates:
-                                    fact["_token_probability"] = candidates.pop(0)
                     except ValueError as exc:  # json.JSONDecodeError is a ValueError
                         parse_failure = str(exc)
                         LOG.warning(
@@ -2375,7 +2340,7 @@ def finalize_document(docket_id: str, doc: Dict[str, Any], status: str,
                 )
             assessment["score"] = _audit_confidence(
                 model_score if model_score is not None else assessment["score"],
-                item.get("_token_probability"), value, evidence,
+                value, evidence,
                 doc["page_text"].get(page_number), item.get("_legibility", "CLEAR"),
                 item.get("_ambiguity_notes", ""),
             )
@@ -2697,10 +2662,11 @@ def _run_processing_job(job_id: str, docket_id: str, uploads: List[Dict[str, Any
                 try:
                     units = make_units(doc)
                 except Exception as exc:  # noqa: BLE001
+                    fallback_blob, fallback_mime = downscale_image(doc["data"], doc["mime"])
                     doc["units"] = [{
                         "label": doc["filename"], "doc": doc, "offset": 0,
-                        "pages": doc["page_count"], "data": doc["data"],
-                        "mime": doc["mime"], "suffix": "",
+                        "pages": doc["page_count"], "data": fallback_blob,
+                        "mime": fallback_mime, "suffix": "",
                         "pages_slice": doc["pages"], "items": None, "status": None,
                         "message": "", "doc_type": None,
                     }]
