@@ -61,6 +61,21 @@ from validated_data import (
     set_review_approval,
     undo_validated_edit,
 )
+from version_history import (
+    CATEGORIES as VERSION_CATEGORIES,
+    STAGES as VERSION_STAGES,
+    VERSION_SCHEMA,
+    VersionError,
+    current_version,
+    declare_version,
+    delete_version,
+    ensure_baseline,
+    grouped_changes,
+    list_versions,
+    normalize_label as normalize_version_label,
+    tag as version_tag,
+    update_version,
+)
 try:
     import rapidfuzz
     import rapidfuzz.fuzz  # noqa: F401  (load the submodules explicitly)
@@ -240,10 +255,10 @@ def document_state_label(status: str) -> str:
 def document_state_badge(status: str) -> str:
     label, kind = DOCUMENT_STATE_META.get(status, (status.capitalize(), ""))
     return badge(label, kind)
-PAGES = ["Dockets", "Workspace", "Organize", "Validation", "Export", "Settings"]
+PAGES = ["Dockets", "Workspace", "Organize", "Validation", "Export", "Version History", "Settings"]
 PAGE_ICONS = {
     "Dockets": "▤", "Workspace": "⬆", "Organize": "⌘", "Validation": "▣",
-    "Export": "⇩", "Settings": "⚙",
+    "Export": "⇩", "Version History": "◷", "Settings": "⚙",
 }
 # One clean, bookmarkable URL path per tab. Navigation lives entirely in the
 # pathname (never in query parameters), which also gives browser back/forward
@@ -254,6 +269,7 @@ PAGE_URL_PATHS = {
     "Organize": "organization",
     "Validation": "validation",
     "Export": "export",
+    "Version History": "version-history",
     "Settings": "settings",
 }
 IDENTITY_CONCEPTS = {
@@ -840,6 +856,9 @@ def init_db() -> bool:
         connection.executescript(SCHEMA)
         connection.executescript(VALUE_GROUP_SCHEMA)
         connection.executescript(VALIDATED_DATA_SCHEMA)
+        connection.executescript(VERSION_SCHEMA)
+        # The application starts at v0 beta; the history is otherwise human-driven.
+        ensure_baseline(connection)
         review_columns = {row["name"] for row in connection.execute(
             "PRAGMA table_info(validated_template_records)"
         )}
@@ -5235,12 +5254,134 @@ def page_settings(dockets: List[sqlite3.Row], active: Optional[sqlite3.Row]) -> 
             st.success("Database and all stored originals passed their checks.", icon="✅")
 
 
+def _render_version_changelog(changes: Dict[str, List[str]]) -> None:
+    """Render one version's changelog, grouped into Added / Fixed / Removed."""
+    if not any(changes.get(category) for category in VERSION_CATEGORIES):
+        st.caption("No changelog entries recorded for this version.")
+        return
+    for category in VERSION_CATEGORIES:
+        items = changes.get(category) or []
+        if not items:
+            continue
+        st.markdown(f"**{category}**")
+        st.markdown("\n".join(f"- {esc(item)}" for item in items))
+
+
+def _render_version_editor(version: sqlite3.Row, changes: Dict[str, List[str]]) -> None:
+    """Edit one version's label, stage and changelog.
+
+    Editing never moves the "current" marker: only declaring a version does that.
+    """
+    version_id = version["id"]
+    with st.form(f"edit_version_form_{version_id}"):
+        label_col, stage_col = st.columns([2, 1])
+        new_label = label_col.text_input("Version", value=version["version"],
+                                         key=f"version_label_{version_id}")
+        new_stage = stage_col.selectbox("Stage", VERSION_STAGES,
+                                        index=VERSION_STAGES.index(version["stage"]),
+                                        key=f"version_stage_{version_id}")
+        added = st.text_area("Added — one item per line", value="\n".join(changes["Added"]),
+                             height=90, key=f"version_added_{version_id}")
+        fixed = st.text_area("Fixed — one item per line", value="\n".join(changes["Fixed"]),
+                             height=90, key=f"version_fixed_{version_id}")
+        removed = st.text_area("Removed — one item per line", value="\n".join(changes["Removed"]),
+                               height=90, key=f"version_removed_{version_id}")
+        saved = st.form_submit_button("Save changes", **stretch())
+    if saved:
+        try:
+            with connect() as connection:
+                update_version(connection, version_id, new_label, new_stage,
+                               {"Added": added, "Fixed": fixed, "Removed": removed})
+        except (VersionError, sqlite3.Error) as exc:
+            st.error(f"Could not save this version: {clean_text(exc)}", icon="🚫")
+        else:
+            queue_flash("success", "Version updated.")
+            st.rerun()
+    if not version["is_current"]:
+        confirmed = st.checkbox(f"Delete {version_tag(version)} permanently",
+                                key=f"version_delete_confirm_{version_id}")
+        if st.button("Delete this version", key=f"version_delete_{version_id}",
+                     disabled=not confirmed, **stretch()):
+            try:
+                with connect() as connection:
+                    delete_version(connection, version_id)
+            except (VersionError, sqlite3.Error) as exc:
+                st.error(f"Could not delete this version: {clean_text(exc)}", icon="🚫")
+            else:
+                queue_flash("success", f"{version_tag(version)} removed from history.")
+                st.rerun()
+
+
+def page_version_history(dockets: List[sqlite3.Row], active: Optional[sqlite3.Row]) -> None:
+    page_header(
+        "Version History",
+        "Declared releases and what changed in each. A version is recorded only when you "
+        "declare it below — nothing increments automatically.",
+        None,
+    )
+    with connect() as connection:
+        current = current_version(connection)
+        versions = list_versions(connection)
+        changes_by_version = {row["id"]: grouped_changes(connection, row["id"])
+                              for row in versions}
+
+    if current is None:
+        empty_state("No versions recorded yet",
+                    "Declare the first version below to start the history.")
+    else:
+        st.markdown("#### Current version")
+        with st.container(border=True):
+            st.markdown(f"## {esc(version_tag(current))}")
+            st.caption(f"Declared {display_time(current['declared_at'])} · recorded manually")
+            _render_version_changelog(changes_by_version[current["id"]])
+
+    with st.expander("Declare a new version", expanded=current is None):
+        st.caption("The version you declare here becomes the current one; older versions "
+                   "and their changelogs stay in the list below.")
+        with st.form("declare_version_form", clear_on_submit=True):
+            label_col, stage_col = st.columns([2, 1])
+            new_label = label_col.text_input("Version", placeholder="v0.1.0",
+                                             key="declare_version_label")
+            new_stage = stage_col.selectbox("Stage", VERSION_STAGES, index=0,
+                                            key="declare_version_stage")
+            added = st.text_area("Added — one item per line", height=90, key="declare_added")
+            fixed = st.text_area("Fixed — one item per line", height=90, key="declare_fixed")
+            removed = st.text_area("Removed — one item per line", height=90, key="declare_removed")
+            declared = st.form_submit_button("Declare version", type="primary", **stretch())
+        if declared:
+            try:
+                with connect() as connection:
+                    declare_version(connection, new_label, new_stage,
+                                    {"Added": added, "Fixed": fixed, "Removed": removed})
+            except (VersionError, sqlite3.Error) as exc:
+                st.error(f"Could not record that version: {clean_text(exc)}", icon="🚫")
+            else:
+                queue_flash("success",
+                            f"{normalize_version_label(new_label)} {new_stage} declared.")
+                st.rerun()
+
+    if current is not None:
+        with st.expander("Edit the current version"):
+            _render_version_editor(current, changes_by_version[current["id"]])
+
+    previous = [row for row in versions if not row["is_current"]]
+    st.markdown("#### Previous versions")
+    if not previous:
+        st.caption("No previous versions yet. Older releases appear here once a newer "
+                   "version is declared.")
+    for row in previous:
+        with st.expander(f"{version_tag(row)} · declared {display_time(row['declared_at'])}"):
+            _render_version_changelog(changes_by_version[row["id"]])
+            _render_version_editor(row, changes_by_version[row["id"]])
+
+
 RENDERERS = {
     "Dockets": page_dockets,
     "Workspace": page_workspace,
     "Organize": page_organize,
     "Validation": page_viewer,
     "Export": page_export,
+    "Version History": page_version_history,
     "Settings": page_settings,
 }
 
