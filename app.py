@@ -240,11 +240,14 @@ def document_state_label(status: str) -> str:
 def document_state_badge(status: str) -> str:
     label, kind = DOCUMENT_STATE_META.get(status, (status.capitalize(), ""))
     return badge(label, kind)
-PAGES = ["Dockets", "Workspace", "Organize", "Viewer", "Validation", "Export", "Settings"]
+PAGES = ["Dockets", "Workspace", "Organize", "Validation", "Export", "Settings"]
 PAGE_ICONS = {
-    "Dockets": "▤", "Workspace": "⬆", "Organize": "⌘", "Viewer": "▣",
-    "Validation": "✔", "Export": "⇩", "Settings": "⚙",
+    "Dockets": "▤", "Workspace": "⬆", "Organize": "⌘", "Validation": "▣",
+    "Export": "⇩", "Settings": "⚙",
 }
+# Bookmarks and restored URLs from before the Viewer tab was renamed still say
+# "Viewer"; map them to the current page instead of bouncing the user to Dockets.
+LEGACY_PAGE_ALIASES = {"Viewer": "Validation"}
 IDENTITY_CONCEPTS = {
     "invoice_number", "po_number", "purchase_order_number", "challan_number",
     "delivery_challan_number", "grn_number", "gstin", "vehicle_number",
@@ -3487,7 +3490,7 @@ def metadata_records(docket_id: str) -> List[dict]:
 
 
 def viewer_metadata_records(docket_id: str) -> List[dict]:
-    """Main Metadata rows for the Viewer table, plus each record's review status.
+    """Main Metadata rows for the Validation table, plus each record's review status.
 
     The record set is identical to the exports — nothing is filtered by review status.
     The review status column is display-only traceability and is never exported."""
@@ -3969,6 +3972,7 @@ def render_topbar(dockets: List[sqlite3.Row]) -> Optional[sqlite3.Row]:
             query_page = st.query_params.get("parchi_page")
         except Exception:
             query_page = None
+        query_page = LEGACY_PAGE_ALIASES.get(query_page, query_page)
         st.session_state["nav"] = query_page if query_page in PAGES else PAGES[0]
     try:
         if st.query_params.get("parchi_page") != st.session_state["nav"]:
@@ -4951,7 +4955,7 @@ def viewer_template_editor(docket_id: str, template_id: str, rows: List[dict]) -
                     set_review_approval(connection, docket_id, template_id, rows,
                                         record_id, approved)
         except (ValueError, sqlite3.Error) as exc:
-            st.error(f"Could not save Viewer edits: {clean_text(exc)}", icon="🚫")
+            st.error(f"Could not save Validation edits: {clean_text(exc)}", icon="🚫")
         else:
             st.session_state[revision_key] = revision + 1
             queue_flash("success", f"Saved {len(changes)} edit(s) and {len(approval_changes)} approval change(s). "
@@ -4964,7 +4968,7 @@ def render_viewer_edit_history(docket_id: str) -> None:
         history = list_validated_edit_history(connection, docket_id)
     st.markdown("### Edit History")
     if not history:
-        st.caption("No Viewer edits have been made.")
+        st.caption("No Validation edits have been made.")
         return
     st.caption("Each field edit is recorded separately. Undo restores only that field edit; "
                "Main Metadata remains unchanged.")
@@ -4988,13 +4992,13 @@ def render_viewer_edit_history(docket_id: str) -> None:
             else:
                 revision_key = f"viewer_editor_revision_{docket_id}_{item['template_id']}"
                 st.session_state[revision_key] = int(st.session_state.get(revision_key, 0)) + 1
-                queue_flash("success", "The selected Viewer edit was undone. Main Metadata is unchanged.")
+                queue_flash("success", "The selected Validation edit was undone. Main Metadata is unchanged.")
                 st.rerun()
 
 
 def page_viewer(dockets: List[sqlite3.Row], active: Optional[sqlite3.Row]) -> None:
     page_header(
-        "Viewer",
+        "Validation",
         "Edit Review Metadata separately from the untouched original — duplicates, "
         "conflicting values, document names and confidence scores are all preserved.",
         active["name"] if active else None,
@@ -5081,26 +5085,6 @@ def page_viewer(dockets: List[sqlite3.Row], active: Optional[sqlite3.Row]) -> No
     render_viewer_edit_history(docket_id)
 
 
-def page_validation(dockets: List[sqlite3.Row], active: Optional[sqlite3.Row]) -> None:
-    page_header("Validation", "Deterministic checks across completeness, evidence, consistency and arithmetic.",
-                active["name"] if active else None)
-    if not need_docket(active):
-        return
-    with st.spinner("Running validation checks…"):
-        report = validation_report(active["id"])
-    counts = {band: sum(r["severity"] == band for r in report) for band in BANDS}
-    cols = st.columns(3)
-    cols[0].metric("Red issues", counts["Red"])
-    cols[1].metric("Yellow issues", counts["Yellow"])
-    cols[2].metric("Green", counts["Green"])
-    if counts["Red"] == 0 and counts["Yellow"] == 0:
-        st.success("No unresolved issues. This docket is ready to export.", icon="✅")
-    st.dataframe(
-        [{"Severity": f"{BAND_META[r['severity']][1]} {r['severity']}", "Check": r["check"],
-          "Details": r["message"]} for r in report],
-        hide_index=True, **stretch(),
-    )
-
 def page_export(dockets: List[sqlite3.Row], active: Optional[sqlite3.Row]) -> None:
     page_header("Export", "Download untouched Main Metadata or the separately reviewed Review Metadata. "
                           "Files use the saved template mappings.", active["name"] if active else None)
@@ -5159,7 +5143,7 @@ def page_export(dockets: List[sqlite3.Row], active: Optional[sqlite3.Row]) -> No
         for row in validated
     ]
     with st.container(border=True):
-        export_panel("Review Metadata", "The full editable metadata copy, including saved Viewer edits. "
+        export_panel("Review Metadata", "The full editable metadata copy, including saved Validation edits. "
                      "Unedited occurrences retain their original confidence scores.",
                      review_export, [], "review_metadata")
     templates = list_templates(active["id"])
@@ -5275,8 +5259,7 @@ RENDERERS = {
     "Dockets": page_dockets,
     "Workspace": page_workspace,
     "Organize": page_organize,
-    "Viewer": page_viewer,
-    "Validation": page_validation,
+    "Validation": page_viewer,
     "Export": page_export,
     "Settings": page_settings,
 }
