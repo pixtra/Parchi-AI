@@ -245,9 +245,17 @@ PAGE_ICONS = {
     "Dockets": "▤", "Workspace": "⬆", "Organize": "⌘", "Validation": "▣",
     "Export": "⇩", "Settings": "⚙",
 }
-# Bookmarks and restored URLs from before the Viewer tab was renamed still say
-# "Viewer"; map them to the current page instead of bouncing the user to Dockets.
-LEGACY_PAGE_ALIASES = {"Viewer": "Validation"}
+# One clean, bookmarkable URL path per tab. Navigation lives entirely in the
+# pathname (never in query parameters), which also gives browser back/forward
+# for free through st.navigation.
+PAGE_URL_PATHS = {
+    "Dockets": "docket",
+    "Workspace": "workspace",
+    "Organize": "organization",
+    "Validation": "validation",
+    "Export": "export",
+    "Settings": "settings",
+}
 IDENTITY_CONCEPTS = {
     "invoice_number", "po_number", "purchase_order_number", "challan_number",
     "delivery_challan_number", "grn_number", "gstin", "vehicle_number",
@@ -520,7 +528,13 @@ def key_id(key: str) -> str:
 
 
 def go_to(page: str) -> None:
-    st.session_state["nav"] = page
+    """Queue a tab switch, applied by main() through st.navigation.
+
+    Widget callbacks run before the script body, where the `st.Page` objects are
+    created, so the target is stored and switched to on the next run. Navigation
+    therefore always goes through the URL pathname — no query parameters.
+    """
+    st.session_state["pending_page"] = page
 
 
 def queue_flash(level: str, message: str) -> None:
@@ -3898,16 +3912,8 @@ def render_error_panel(exc: BaseException, where: str) -> None:
 
 # ---------------------------------------------------------------- top navigation
 def active_docket(dockets: List[sqlite3.Row]) -> Optional[sqlite3.Row]:
-    ids = {d["id"] for d in dockets}
+    # The open docket is session state only: URLs carry the tab, never a docket id.
     active_id = st.session_state.get("active_docket")
-    if active_id not in ids:
-        try:
-            query_id = st.query_params.get("parchi_docket")
-        except Exception:  # tolerate older Streamlit runtimes and malformed URLs
-            query_id = None
-        active_id = query_id if query_id in ids else None
-        if active_id:
-            st.session_state["active_docket"] = active_id
     return next((d for d in dockets if d["id"] == active_id), None)
 
 
@@ -3947,38 +3953,12 @@ def render_topbar_status(docket_id: Optional[str]) -> None:
 
 
 def render_topbar(dockets: List[sqlite3.Row]) -> Optional[sqlite3.Row]:
+    # Docket choice lives in session state (never in the URL). With none chosen yet,
+    # the most recent docket is opened so every tab has a working context.
     if dockets:
         ids = [d["id"] for d in dockets]
         if st.session_state.get("active_docket") not in ids:
-            try:
-                query_id = st.query_params.get("parchi_docket")
-            except Exception:
-                query_id = None
-            st.session_state["active_docket"] = query_id if query_id in ids else ids[0]
-        selected_docket = str(st.session_state["active_docket"])
-        try:
-            if st.query_params.get("parchi_docket") != selected_docket:
-                st.query_params["parchi_docket"] = selected_docket
-        except Exception:
-            pass
-    else:
-        try:
-            if "parchi_docket" in st.query_params:
-                del st.query_params["parchi_docket"]
-        except Exception:
-            pass
-    if st.session_state.get("nav") not in PAGES:
-        try:
-            query_page = st.query_params.get("parchi_page")
-        except Exception:
-            query_page = None
-        query_page = LEGACY_PAGE_ALIASES.get(query_page, query_page)
-        st.session_state["nav"] = query_page if query_page in PAGES else PAGES[0]
-    try:
-        if st.query_params.get("parchi_page") != st.session_state["nav"]:
-            st.query_params["parchi_page"] = st.session_state["nav"]
-    except Exception:
-        pass
+            st.session_state["active_docket"] = ids[0]
     current_docket = active_docket(dockets)
 
     brand, docket_col, chips_col = st.columns([3, 3, 3], vertical_alignment="center")
@@ -4038,7 +4018,7 @@ def create_docket_callback() -> None:
         return
     docket_id = create_docket(name, docket_type)
     st.session_state["active_docket"] = docket_id
-    st.session_state["nav"] = "Workspace"
+    go_to("Workspace")
     st.session_state["new_docket_name"] = ""
     st.session_state["new_docket_type"] = "Select a docket type"
     queue_flash("success", f"Docket “{name}” created.")
@@ -4046,7 +4026,7 @@ def create_docket_callback() -> None:
 
 def open_docket(docket_id: str) -> None:
     st.session_state["active_docket"] = docket_id
-    st.session_state["nav"] = "Workspace"
+    go_to("Workspace")
 
 
 @guarded
@@ -5265,25 +5245,67 @@ RENDERERS = {
 }
 
 
+def _clear_legacy_query_params() -> None:
+    """Drop the old ?parchi_page=…&parchi_docket=… parameters from bookmarked links.
+
+    Navigation now lives in the URL pathname and the open docket in session state,
+    so those parameters are meaningless; clearing them once keeps the address bar
+    clean instead of echoing stale ids from earlier versions.
+    """
+    try:
+        for name in ("parchi_page", "parchi_docket"):
+            if name in st.query_params:
+                del st.query_params[name]
+    except Exception:  # noqa: BLE001 - URL cleanup must never block the app
+        pass
+
+
+def _page_entry(page_name: str, context: Dict[str, Any]) -> Callable[[], None]:
+    """Adapt a (dockets, active) page function to the no-argument callable that
+    st.navigation runs, sharing the docket context resolved by the topbar."""
+    def run_page() -> None:
+        RENDERERS[page_name](context["dockets"], context["active"])
+
+    run_page.__name__ = f"page_{page_name.lower()}"
+    return run_page
+
+
 def main() -> None:
     st.set_page_config(page_title="Parchi AI", page_icon="📄", layout="wide",
                        initial_sidebar_state="collapsed")
     inject_css()
+    _clear_legacy_query_params()
+    # One st.Page per tab: the URL pathname is the single source of truth for the open
+    # tab, which is what makes /validation etc. bookmarkable and lets the browser's
+    # back/forward buttons move between tabs. The nav widget itself stays hidden
+    # because the tab buttons in the topbar are the visible navigation.
+    context: Dict[str, Any] = {"dockets": [], "active": None}
+    pages = {
+        name: st.Page(_page_entry(name, context), title=name,
+                      url_path=PAGE_URL_PATHS[name], default=name == PAGES[0])
+        for name in PAGES
+    }
+    selected = st.navigation(list(pages.values()), position="hidden")
+    page = next((name for name, handle in pages.items()
+                 if handle.url_path == selected.url_path), PAGES[0])
+    # Keep the breadcrumb, the highlighted tab and the error boundary in step with the URL.
+    st.session_state["nav"] = page
+    # Tab buttons write a target here from their callbacks (see go_to); switching from
+    # the script body keeps the URL path as the only navigation state.
+    requested = st.session_state.pop("pending_page", None)
+    if requested in pages and requested != page:
+        st.switch_page(pages[requested])
     try:
         init_db()
         dockets = list_dockets()
         active = render_topbar(dockets)
-        # render_topbar restores both docket and page from the URL after a browser
-        # refresh, so a live run returns to the same workspace and loader.
-        page = st.session_state.get("nav", PAGES[0])
-        if page not in RENDERERS:
-            page = PAGES[0]
+        context.update(dockets=dockets, active=active)
         render_flash()
         # Live processing banner on every page: throbber, overall progress and the
         # per-document queue for the active docket's run (see render_processing_loader).
         if active is not None:
             render_processing_loader(active["id"])
-        RENDERERS[page](dockets, active)
+        selected.run()
     except Exception as exc:  # noqa: BLE001  (error boundary)
         if is_control_flow(exc):
             raise
