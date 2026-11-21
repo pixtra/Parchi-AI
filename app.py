@@ -444,7 +444,6 @@ Rules:
 - Report links between documents (invoice to PO, challan to GRN, weighment slip to challan)
   in cross_references only when the text shows the link."""
 
-
 # ---------------------------------------------------------------- utilities
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _NUMERIC_RE = re.compile(r"^[+-]?[\d,]*\.?\d+$")
@@ -4863,7 +4862,7 @@ def viewer_frame(rows: List[dict], show_status: bool = False) -> None:
 
     `show_status` adds a Review Status column (display-only traceability); it is never
     part of the exported four-field schema."""
-    template_columns = ["Source Label", "Record ID"] if any("source_label" in row for row in rows) else []
+    template_columns = ["Record ID"] if any("record_id" in row for row in rows) else []
     columns = VIEWER_COLUMNS + template_columns + (["Review Status"] if show_status else [])
     frame = pd.DataFrame(
         [
@@ -4872,7 +4871,6 @@ def viewer_frame(rows: List[dict], show_status: bool = False) -> None:
                 "Label": record["label"],
                 "Value": record["value"],
                 "Confidence Score": clamp_confidence(record["confidence_score"], 50),
-                "Source Label": record.get("source_label", ""),
                 "Record ID": record.get("record_id", ""),
                 "Review Status": record.get("review_status", ""),
             }
@@ -4897,11 +4895,10 @@ def viewer_template_editor(docket_id: str, template_id: str, rows: List[dict]) -
             "Value": row["value"],
             "Confidence Score": int(row["confidence_score"]),
             "Approved": bool(row.get("review_approved", False)),
-            "Source Label": row.get("source_label", ""),
             "Record ID": row["record_id"],
             **({"Review Status": row.get("review_status", "")} if has_status else {}),
         } for row in rows]
-    columns = ["Approved", "Document Name", "Label", "Value", "Confidence Score", "Source Label", "Record ID"]
+    columns = ["Approved", "Document Name", "Label", "Value", "Confidence Score", "Record ID"]
     if has_status:
         columns.append("Review Status")
     frame = pd.DataFrame(data, columns=columns)
@@ -4921,11 +4918,10 @@ def viewer_template_editor(docket_id: str, template_id: str, rows: List[dict]) -
             "Label": st.column_config.TextColumn("Label", required=True),
             "Value": st.column_config.TextColumn("Value"),
             "Confidence Score": st.column_config.NumberColumn("Confidence Score"),
-            "Source Label": st.column_config.TextColumn("Source Label"),
             "Record ID": None,
             **({"Review Status": st.column_config.TextColumn("Review Status")} if has_status else {}),
         },
-        disabled=["Document Name", "Confidence Score", "Source Label", "Record ID"]
+        disabled=["Document Name", "Confidence Score", "Record ID"]
                  + (["Review Status"] if has_status else []),
     )
     baseline_by_id = {row["record_id"]: row for row in rows}
