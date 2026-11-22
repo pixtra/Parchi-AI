@@ -532,6 +532,37 @@ replace an existing client template label with an extracted label.
 Use RapidFuzz on the CPU. Do not introduce embeddings, a second AI call,
 or a model download for this task.
 
+#### The Apply board (current implementation)
+
+`Organize → Apply existing template` renders three aligned columns:
+template labels (fixed text, in template order), one drop slot per
+label, and the Main Metadata labels grouped by source document, followed
+by a separate Grouped Values section whose pills carry their own colour.
+
+-   Dropping a label or a Grouped Value on a slot maps it to that
+    template label **for this docket only**. Nothing in Main Metadata is
+    merged, renamed or removed.
+-   A slot holds exactly one pill. Dropping another pill on a filled
+    slot replaces that docket's mapping; × removes it. The source pill
+    stays available in the right-hand column, so a mapping is moved by
+    dropping the same source on another slot.
+-   A pill marked `template` comes from the template's own wiring
+    (`template_fields`) and cannot be removed from the board; change it
+    in `Organize → Manage saved templates`. Template label sources are
+    locked, template Grouped Value sources can be redirected per docket
+    by dropping the group on another label.
+-   When more than one source feeds a label, the slot shows the source
+    the user can act on plus a `+N` badge whose tooltip names the others;
+    every one of them still reaches the export.
+-   Grouped Value placement is stored per docket in
+    `template_group_mappings` (`template_mapping.py`), because templates
+    are workspace-wide. Label placement stays in `label_mappings`.
+    Both are resolved by `client_template_records`.
+-   Exact (namesake) labels are still approved automatically, except
+    where the user removed that exact pairing from the board. Suggested
+    matches, all saved mappings and a keyboard-only "Map manually" path
+    remain below the board as expanders.
+
 ### Stage 7 --- Build the client-specific result
 
 Use the approved mappings and selected template labels to organise the

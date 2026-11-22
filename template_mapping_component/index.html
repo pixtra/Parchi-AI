@@ -1,0 +1,476 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="sortable.min.js"></script>
+<style>
+  /* Same tokens as the app's inject_css so the board reads as part of the page, not a widget. */
+  :root {
+    color-scheme: dark;
+    --bg:#10141b; --panel:#171c25; --panel2:#1e2430; --line:#2c3545;
+    --ink:#eef2f8; --muted:#a4afc1; --accent:#6c8cff; --warn:#f2c46d; --ok:#4fd6a8;
+    --row-h:46px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: transparent; }
+  body { font: 14px/1.45 "Source Sans Pro", -apple-system, "Segoe UI", system-ui, sans-serif; color: var(--ink); }
+
+  /* Three columns: fixed template labels, one slot per label, draggable sources.
+     Rows 1 and 2 share --row-h so a label and its slot are always on the same line. */
+  .board { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.05fr) minmax(0, 1.55fr);
+           gap: 14px; align-items: stretch; }
+  @media (max-width: 880px) {
+    .board { grid-template-columns: minmax(0, 1fr); }
+    .rows, .sources { max-height: none; }
+  }
+
+  .panel { background: linear-gradient(155deg, #191f29, var(--panel)); border: 1px solid var(--line);
+           border-radius: 12px; padding: 13px; min-width: 0; box-shadow: 0 5px 16px rgba(0,0,0,.12); }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+                margin-bottom: 10px; min-height: 24px; }
+  .panel-head h3 { margin: 0; font-size: 13.5px; font-weight: 700; letter-spacing: .01em; }
+  .count { font-size: 11.5px; color: var(--muted); border: 1px solid var(--line);
+           border-radius: 999px; padding: 2px 9px; white-space: nowrap; }
+  .hint { color: var(--muted); font-size: 12.5px; margin: 2px 0 8px; }
+
+  /* One row per template label in both of the first two columns. */
+  .rows { display: grid; grid-auto-rows: var(--row-h); gap: 8px; max-height: 520px; overflow-y: auto;
+          padding-right: 5px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  .label-row { display: flex; align-items: center; gap: 8px; min-width: 0; border: 1px solid transparent;
+               border-radius: 9px; padding: 0 8px; }
+  .label-row .name { font-weight: 650; font-size: 13px; white-space: nowrap; overflow: hidden;
+                     text-overflow: ellipsis; }
+  .label-row.unmapped .name { color: #c7d0e0; }
+  .label-row.mapped { background: rgba(79, 214, 168, .06); border-color: rgba(79, 214, 168, .2); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #3a465c; flex: 0 0 auto; }
+  .label-row.mapped .dot { background: var(--ok); }
+  .tick { margin-left: auto; color: var(--ok); font-size: 12px; flex: 0 0 auto; }
+
+  .slot { display: flex; align-items: center; gap: 6px; min-width: 0; border: 1.5px dashed #3a465c;
+          border-radius: 10px; padding: 4px 8px; background: rgba(16, 20, 27, .4);
+          transition: border-color .12s, background .12s; }
+  .slot.empty::before { content: "Drop a label here"; color: var(--muted); font-size: 12.5px; }
+  .slot.filled { border-style: solid; border-color: #3d4b63; background: rgba(34, 42, 58, .6); }
+  .slot.locked { border-color: #4a3f6b; }
+  .slot.drag-target { border-color: var(--accent); }
+  .slot.drag-over { border-color: var(--warn); background: rgba(242, 196, 109, .08); }
+  .slot.reject { border-color: #b4535c; background: rgba(180, 83, 92, .12); }
+
+  .pill { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; min-height: 30px;
+          border: 1px solid #617ce0; border-radius: 999px; padding: 4px 10px; background: #222a3a;
+          color: var(--ink); cursor: grab; user-select: none; -webkit-user-select: none; }
+  .pill:active { cursor: grabbing; }
+  .pill .lbl { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden;
+               text-overflow: ellipsis; }
+  .pill .val { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis;
+               white-space: nowrap; max-width: 140px; }
+  .pill .score { font-size: 10.5px; color: #9db4ff; white-space: nowrap; }
+  .pill.group { color: #fff; }
+  .pill.sortable-ghost { opacity: .35; }
+  .pill.sortable-drag { box-shadow: 0 8px 20px rgba(0,0,0,.45); }
+  .slot .pill { flex: 1 1 auto; }
+  .remove-pill { border: 0; background: transparent; color: #ffc2c7; cursor: pointer; padding: 0 2px;
+                 font: inherit; font-size: 14px; line-height: 1; flex: 0 0 auto; }
+  .remove-pill:hover { color: #fff; }
+  .badge { font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px;
+           padding: 1px 7px; white-space: nowrap; flex: 0 0 auto; }
+  .badge.lock { color: #c7b6ff; border-color: #4a3f6b; }
+
+  /* Sources keep their document association; the panel scrolls instead of growing. */
+  /* The filter stays put; only the source list scrolls. */
+  .sources-wrap { display: flex; flex-direction: column; min-height: 0; }
+  .sources { display: flex; flex-direction: column; gap: 10px; max-height: 520px; overflow-y: auto;
+             padding-right: 5px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  .doc { border: 1px solid #303a4b; border-radius: 9px; padding: 9px;
+         background: linear-gradient(145deg, #202734, #1c222d); }
+  .doc-title { font-size: 12.5px; color: var(--muted); font-weight: 600; margin-bottom: 8px;
+               overflow-wrap: anywhere; }
+  .zone { display: flex; flex-wrap: wrap; align-content: flex-start; gap: 8px; min-height: 44px;
+          border: 1.5px dashed #3a465c; border-radius: 10px; padding: 8px;
+          background: rgba(16, 20, 27, .4); transition: border-color .12s, background .12s; }
+  .zone.drag-target { border-color: var(--accent); }
+  .zone.drag-over { border-color: var(--warn); background: rgba(242, 196, 109, .08); }
+  .empty { color: var(--muted); font-size: 12.5px; padding: 4px 2px; }
+
+  .filter { width: 100%; margin: 0 0 9px; padding: 6px 10px; border: 1px solid var(--line);
+            border-radius: 8px; background: rgba(16, 20, 27, .55); color: var(--ink);
+            font: inherit; font-size: 12.5px; }
+  .filter::placeholder { color: #8794a8; }
+  .filter:focus { outline: none; border-color: var(--accent); }
+  .pill[hidden], .doc[hidden] { display: none; }
+
+  .group-section { border-color: #3b3358; background: linear-gradient(145deg, #241f36, #1d1a2b); }
+  .group-section .doc-title { color: #c7b6ff; }
+  .group-zone { border-style: solid; border-color: #3b3358; background: rgba(43, 36, 64, .35); }
+</style>
+</head>
+<body>
+<div class="board" id="root"></div>
+<script>
+(function () {
+  // The board is render-only: every drop or removal is sent to Python, which validates it,
+  // writes it and reruns. There is no draft to keep in sync, so no localStorage state.
+  let currentArgs = {};
+
+  function send(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+  }
+  function fitHeight() {
+    send("streamlit:setFrameHeight", { height: Math.ceil(document.body.scrollHeight) + 4 });
+  }
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;   // never interpret extracted text as HTML
+    return node;
+  }
+  function groupColour(id, lightness) {
+    let hue = 0;
+    for (const ch of String(id)) hue = (hue * 31 + ch.charCodeAt(0)) % 360;
+    return "hsl(" + hue + " 45% " + (lightness || 30) + "%)";
+  }
+  function eventId() {
+    return (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+      : String(Date.now()) + Math.random();
+  }
+  function emitAction(action, target, source) {
+    send("streamlit:setComponentValue", {
+      value: {
+        action: action,
+        target_label: target,
+        source_type: source.source_type,
+        source_id: source.source_id,
+        source_label: source.source_label,
+        event_id: eventId()
+      },
+      dataType: "json"
+    });
+  }
+
+  // ---------------------------------------------------------------- pills
+  // A source pill is a Main Metadata label occurrence (one per fact) or a saved group.
+  function sourcePill(item) {
+    const pill = el("div", "pill" + (item.source_type === "group" ? " group" : ""));
+    pill.dataset.sourceType = item.source_type;
+    pill.dataset.sourceId = item.source_id;
+    pill.dataset.sourceLabel = item.source_label;
+    pill.appendChild(el("span", "lbl", item.label));
+    if (item.source_type === "group") {
+      pill.style.background = groupColour(item.source_id);
+      pill.style.borderColor = groupColour(item.source_id, 55);
+      pill.title = "Grouped Value “" + item.label + "” · " + item.count +
+        " record(s). Drag it to a template label to send its first prioritized record there.";
+      pill.appendChild(el("span", "badge", item.count + " rec"));
+    } else {
+      pill.title = item.document + " · " + item.label + " · " + item.value +
+        ". Drag it to the template label it should fill.";
+      pill.appendChild(el("span", "val", item.value));
+      pill.appendChild(el("span", "score", item.score + "%"));
+    }
+    pill.dataset.search = [item.label, item.value || "", item.document || ""]
+      .join(" ").toLowerCase();
+    return pill;
+  }
+
+  // A mapped pill already sits in a slot. Template-wired groups are draggable but not
+  // removable: only the template (Organize → Manage template) can drop that source.
+  function mappedPill(slot, target) {
+    const pill = el("div", "pill" + (slot.source_type === "group" ? " group" : ""));
+    pill.dataset.sourceType = slot.source_type;
+    pill.dataset.sourceId = slot.source_id;
+    pill.dataset.sourceLabel = slot.source_label;
+    pill.appendChild(el("span", "lbl", slot.source_label));
+    if (slot.source_type === "group") {
+      pill.style.background = groupColour(slot.source_id);
+      pill.style.borderColor = groupColour(slot.source_id, 55);
+      pill.appendChild(el("span", "badge", (slot.count || 0) + " rec"));
+      pill.title = "Grouped Value “" + slot.source_label + "” fills “" + target + "”.";
+    } else {
+      pill.title = "Label “" + slot.source_label + "” fills “" + target + "”.";
+    }
+    if (slot.locked) {
+      const lock = el("span", "badge lock", "template");
+      lock.title = slot.source_type === "group"
+        ? "This Grouped Value is wired by the template. Drag the group from Grouped Values " +
+          "onto another label to change where it goes in this docket."
+        : "This source is defined in the template itself. Change it in Organize → " +
+          "Manage template, or drop a label here to map it in this docket.";
+      pill.appendChild(lock);
+      if (slot.source_type === "label") pill.classList.add("fixed");
+    }
+    if (slot.extras) {
+      const extra = el("span", "badge", "+" + slot.extras);
+      extra.title = "Also feeding this label: " +
+        (slot.extra_sources && slot.extra_sources.length
+          ? slot.extra_sources.join(", ")
+          : slot.extras + " more source(s)");
+      pill.appendChild(extra);
+    }
+    if (!slot.locked) {
+      const remove = el("button", "remove-pill", "×");
+      remove.type = "button";
+      remove.title = "Remove this mapping";
+      remove.setAttribute("aria-label", "Remove the mapping for " + target);
+      remove.addEventListener("pointerdown", event => event.stopPropagation());
+      remove.addEventListener("click", event => {
+        event.preventDefault();
+        event.stopPropagation();
+        emitAction("unmap", target, slot);
+      });
+      pill.appendChild(remove);
+    }
+    return pill;
+  }
+
+  // ---------------------------------------------------------------- drag and drop
+  function cleanupDrag() {
+    document.querySelectorAll(".slot, .zone")
+      .forEach(node => node.classList.remove("drag-target", "drag-over"));
+  }
+  function refreshSlot(slot) {
+    const filled = !!slot.querySelector(".pill");
+    slot.classList.toggle("filled", filled);
+    slot.classList.toggle("empty", !filled);
+  }
+  function hoverHighlight(node) {
+    node.addEventListener("pointerenter", () => {
+      if (document.querySelector(".sortable-drag, .sortable-fallback")) {
+        node.classList.add("drag-over");
+      }
+    });
+    node.addEventListener("pointerleave", () => node.classList.remove("drag-over"));
+  }
+
+  function sourceSortable(zone) {
+    new Sortable(zone, {
+      group: { name: "template-mapping", pull: true, put: false },
+      draggable: ".pill",
+      sort: false,
+      forceFallback: true,        // pointer-driven drag: identical in every browser, inside the iframe
+      fallbackTolerance: 3,
+      animation: 120,
+      ghostClass: "sortable-ghost",
+      dragClass: "sortable-drag",
+      scroll: true,
+      scrollSensitivity: 60,
+      scrollSpeed: 12,
+      removeOnSpill: false,
+      onStart: () => document.querySelectorAll(".slot")
+        .forEach(slot => slot.classList.add("drag-target")),
+      onEnd: cleanupDrag,
+    });
+    hoverHighlight(zone);
+  }
+
+  function slotSortable(slot) {
+    new Sortable(slot, {
+      group: {
+        name: "template-mapping",
+        // Mappings are never dragged out of a slot: the source stays in column 3, so
+        // dropping the same source on another slot moves it (and leaves the old one empty).
+        pull: false,
+        put: true,                // every slot accepts a drop; onAdd replaces what was there
+      },
+      draggable: ".pill",
+      sort: false,                // slots hold one pill; they are drop targets, not lists
+      filter: ".remove-pill, .fixed",
+      preventOnFilter: false,
+      forceFallback: true,
+      fallbackTolerance: 3,
+      animation: 120,
+      ghostClass: "sortable-ghost",
+      dragClass: "sortable-drag",
+      removeOnSpill: false,
+      onAdd: (event) => {
+        // Sortable can resolve a drop onto a slot that already holds a pill as the slot
+        // below it, so the slot the user actually hovered wins; `event.to` is the fallback.
+        const hovered = document.querySelector(".slot.drag-over");
+        const target = hovered || event.to;
+        if (target !== event.to) target.appendChild(event.item);
+        // Exactly one pill per slot: a drop replaces whatever was there.
+        target.querySelectorAll(".pill")
+          .forEach(node => { if (node !== event.item) node.remove(); });
+        document.querySelectorAll(".slot").forEach(refreshSlot);
+        emitAction("map", target.dataset.target, {
+          source_type: event.item.dataset.sourceType,
+          source_id: event.item.dataset.sourceId,
+          source_label: event.item.dataset.sourceLabel,
+        });
+      },
+      onEnd: () => {
+        cleanupDrag();
+        refreshSlot(slot);     // a pill dragged out of this slot leaves it empty
+      },
+    });
+    hoverHighlight(slot);
+  }
+
+  // Keep the first two columns scrolled together so rows never drift apart.
+  function linkScroll(first, second) {
+    let syncing = false;
+    const follow = (from, to) => () => {
+      if (syncing) return;
+      syncing = true;
+      to.scrollTop = from.scrollTop;
+      syncing = false;
+    };
+    first.addEventListener("scroll", follow(first, second));
+    second.addEventListener("scroll", follow(second, first));
+  }
+
+  // Filtering hides pills, never moves or maps them: a filtered-out label is still saved.
+  function applyFilter(query) {
+    const needle = String(query || "").trim().toLowerCase();
+    document.querySelectorAll(".sources .pill").forEach(pill => {
+      pill.hidden = !!needle && !String(pill.dataset.search || "").includes(needle);
+    });
+    document.querySelectorAll(".sources .doc").forEach(box => {
+      const pills = box.querySelectorAll(".pill");
+      const visible = [...pills].some(pill => !pill.hidden);
+      box.hidden = !!needle && pills.length > 0 && !visible;
+      const empty = box.querySelector(".zone > .empty");
+      if (empty) empty.hidden = !!needle;
+    });
+    const hint = document.getElementById("filter-empty");
+    hint.hidden = !needle || [...document.querySelectorAll(".sources .pill")]
+      .some(pill => !pill.hidden);
+    fitHeight();
+  }
+
+  function filterBox() {
+    const box = el("input", "filter");
+    box.type = "search";
+    box.placeholder = "Filter labels, values or files…";
+    box.setAttribute("aria-label", "Filter source labels");
+    box.addEventListener("input", () => applyFilter(box.value));
+    return box;
+  }
+
+  function panel(title, count, body) {
+    const box = el("section", "panel");
+    const head = el("div", "panel-head");
+    head.appendChild(el("h3", null, title));
+    if (count !== undefined) head.appendChild(el("span", "count", String(count)));
+    box.appendChild(head);
+    box.appendChild(body);
+    return box;
+  }
+
+  function render(args) {
+    currentArgs = args || {};
+    const labels = (currentArgs.labels || []).map(String);
+    const mappings = currentArgs.mappings || {};
+    const documents = currentArgs.documents || {};
+    const groups = currentArgs.groups || [];
+
+    const root = document.getElementById("root");
+    root.textContent = "";
+
+    // -------------------------------------------------- columns 1 and 2
+    const labelRows = el("div", "rows");
+    labelRows.id = "label-rows";
+    const slotRows = el("div", "rows");
+    slotRows.id = "slot-rows";
+    let mapped = 0;
+    labels.forEach(label => {
+      const slot = mappings[label];
+      const row = el("div", "label-row " + (slot ? "mapped" : "unmapped"));
+      row.title = label;
+      row.appendChild(el("span", "dot"));
+      row.appendChild(el("span", "name", label));
+      if (slot) {
+        mapped += 1;
+        row.appendChild(el("span", "tick", "✓"));
+      }
+      labelRows.appendChild(row);
+
+      const cell = el("div", "slot");
+      cell.dataset.target = label;
+      cell.setAttribute("role", "group");
+      cell.setAttribute("aria-label", "Mapping for " + label);
+      if (slot) {
+        cell.classList.add("filled");
+        if (slot.locked) cell.classList.add("locked");
+        cell.appendChild(mappedPill(slot, label));
+      } else {
+        cell.classList.add("empty");
+      }
+      slotRows.appendChild(cell);
+      slotSortable(cell);
+    });
+    if (!labels.length) {
+      labelRows.appendChild(el("div", "empty", "This template has no labels yet."));
+      slotRows.appendChild(el("div", "empty", "Add labels in Organize → Manage template."));
+    }
+
+    const labelsPanel = panel("Template Labels", labels.length, labelRows);
+    const mappingPanel = panel("Mapping", mapped + "/" + labels.length, slotRows);
+    linkScroll(labelRows, slotRows);
+
+    // -------------------------------------------------- column 3
+    const sourcesBody = el("div", "sources");
+    const names = Object.keys(documents).sort((a, b) => a.localeCompare(b));
+    if (!names.length) {
+      sourcesBody.appendChild(el("div", "empty",
+        "No Main Metadata labels in the selected documents."));
+    }
+    names.forEach(name => {
+      const box = el("div", "doc");
+      box.appendChild(el("div", "doc-title", name));
+      const zone = el("div", "zone");
+      zone.dataset.document = name;
+      documents[name].forEach(item => zone.appendChild(sourcePill({
+        source_type: "label", source_id: item.label, source_label: item.label,
+        label: item.label, value: item.value, score: item.score, document: item.document,
+      })));
+      if (!zone.children.length) zone.appendChild(el("div", "empty", "No labels here."));
+      box.appendChild(zone);
+      sourcesBody.appendChild(box);
+      sourceSortable(zone);
+    });
+
+    // Grouped Values are a separate section with their own colours so they cannot be
+    // mistaken for individual document occurrences.
+    const groupBox = el("div", "doc group-section");
+    groupBox.appendChild(el("div", "doc-title", "Grouped Values"));
+    const groupZone = el("div", "zone group-zone");
+    groups.forEach(group => groupZone.appendChild(sourcePill({
+      source_type: "group", source_id: group.id, source_label: group.name,
+      label: group.name, count: group.count || 0,
+    })));
+    if (!groups.length) {
+      groupZone.appendChild(el("div", "empty", "No saved groups. Create one in Organize → Group values."));
+    }
+    groupBox.appendChild(groupZone);
+    sourcesBody.appendChild(groupBox);
+    sourceSortable(groupZone);
+
+    const pillCount = names.reduce((total, name) => total + documents[name].length, 0)
+      + groups.length;
+    const noMatch = el("div", "empty", "No source label matches that filter.");
+    noMatch.id = "filter-empty";
+    noMatch.hidden = true;
+    const sourcesWrap = el("div", "sources-wrap");
+    sourcesWrap.appendChild(filterBox());
+    sourcesWrap.appendChild(sourcesBody);
+    sourcesWrap.appendChild(noMatch);
+    const sourcesPanel = panel("Main Metadata Labels",
+                               pillCount ? pillCount + " pill(s)" : undefined, sourcesWrap);
+
+    root.appendChild(labelsPanel);
+    root.appendChild(mappingPanel);
+    root.appendChild(sourcesPanel);
+    requestAnimationFrame(fitHeight);
+  }
+
+  window.addEventListener("message", event => {
+    const msg = event.data;
+    if (!msg || msg.type !== "streamlit:render") return;
+    render(msg.args || {});
+  });
+  if (window.ResizeObserver) new ResizeObserver(fitHeight).observe(document.body);
+  send("streamlit:componentReady", { apiVersion: 1 });
+})();
+</script>
+</body>
+</html>

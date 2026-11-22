@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app
+from template_mapping import TEMPLATE_MAPPING_SCHEMA
 from validated_data import (
     VALIDATED_DATA_SCHEMA,
     apply_validated_records,
@@ -201,6 +202,7 @@ class ValidatedDataTests(unittest.TestCase):
                 group_id TEXT, fact_id TEXT, priority INTEGER, PRIMARY KEY(group_id,fact_id)
             );
         """)
+        db.executescript(TEMPLATE_MAPPING_SCHEMA)
         db.executemany("INSERT INTO documents VALUES (?, ?)", [("d1", "first.pdf"), ("d2", "second.pdf")])
         db.executemany("INSERT INTO facts VALUES (?, 'dock', ?, ?, ?, ?, 'driver', 1, ?)", [
             ("f1", "d1", "Driver", "Higher confidence", 98, "1"),

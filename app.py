@@ -61,6 +61,14 @@ from validated_data import (
     set_review_approval,
     undo_validated_edit,
 )
+from template_mapping import (
+    TEMPLATE_MAPPING_SCHEMA,
+    clear_target as clear_template_target,
+    load_group_mappings,
+    map_group,
+    prune_group_mappings,
+    unmap_group,
+)
 from version_history import (
     CATEGORIES as VERSION_CATEGORIES,
     STAGES as VERSION_STAGES,
@@ -119,6 +127,17 @@ _value_groups_component = (
     components.declare_component("parchi_value_groups", path=str(_VALUE_GROUP_COMPONENT_DIR))
     if _VALUE_GROUP_COMPONENT_DIR.is_dir() else None
 )
+# Drag-and-drop board for applying a client template (Organize → Apply existing template).
+# It reuses the grouping board's pill styling and Sortable setup, but has its own asset
+# folder so a change here can never break manual grouping.
+_TEMPLATE_MAPPING_COMPONENT_DIR = BASE_DIR / "template_mapping_component"
+_template_mapping_component = (
+    components.declare_component("parchi_template_mapping",
+                                 path=str(_TEMPLATE_MAPPING_COMPONENT_DIR))
+    if _TEMPLATE_MAPPING_COMPONENT_DIR.is_dir() else None
+)
+
+
 def _env(name: str, default: Any = "") -> Any:
     """Read PARCHI_<name> configuration values."""
     return os.getenv(f"PARCHI_{name}", default)
@@ -857,6 +876,7 @@ def init_db() -> bool:
         connection.executescript(VALUE_GROUP_SCHEMA)
         connection.executescript(VALIDATED_DATA_SCHEMA)
         connection.executescript(VERSION_SCHEMA)
+        connection.executescript(TEMPLATE_MAPPING_SCHEMA)
         # The application starts at v0 beta; the history is otherwise human-driven.
         ensure_baseline(connection)
         review_columns = {row["name"] for row in connection.execute(
@@ -1246,6 +1266,9 @@ def delete_mappings_to_labels(docket_id: str, template_id: str, labels: Iterable
             "DELETE FROM label_mappings WHERE template_id = ? AND requested_label = ?",
             [(template_id, label) for label in labels],
         )
+        # Grouped Values can be pointed at any label from the Apply board; drop overrides
+        # that now target a label the template no longer offers.
+        prune_group_mappings(connection, template_id, labels)
 
 
 def delete_mapping(docket_id: str, template_id: str, source_label: str, requested_label: str) -> None:
@@ -3562,7 +3585,8 @@ def client_template_records(docket_id: str, template: sqlite3.Row) -> Tuple[List
     Read-only: rendering a page never creates or changes a mapping. Mappings are created only
     by the Organize tab (direct labels on create/edit, exact and approved matches on apply).
     Duplicates and conflicting values stay separate rows with their document names and scores.
-    Template labels with no saved mapping are reported in `missing`, never filled in.
+    Template labels with nothing to export are reported in `missing`, never filled in.
+    Grouped Values mapped in this docket override where their template source points.
     """
     try:
         raw_labels = json.loads(template["labels_json"])
@@ -3598,9 +3622,18 @@ def client_template_records(docket_id: str, template: sqlite3.Row) -> Tuple[List
             ).fetchall()
             for member in member_rows:
                 membership.setdefault(member["group_id"], []).append(member["fact_id"])
+            # A Grouped Value can be pointed at any template label from the Apply board.
+            # That choice belongs to one docket, so it lives in template_group_mappings
+            # instead of the workspace-wide template_fields. Unknown labels are ignored.
+            overrides = {group_id: target for group_id, target
+                         in load_group_mappings(connection, docket_id, template["id"]).items()
+                         if normalize_label(target) in {normalize_label(label) for label in labels}}
         records_by_id = {record["id"]: record for record in rows}
+        field_group_ids = {row["source_id"] for row in field_rows if row["source_type"] == "group"}
         matched = {row["id"]: 0 for row in field_rows}
         for field in field_rows:
+            destination = (overrides.get(field["source_id"], field["destination_label"])
+                           if field["source_type"] == "group" else field["destination_label"])
             if field["source_type"] == "group":
                 ordered_ids = membership.get(field["source_id"], [])
                 allowed_ids = set(ordered_ids)
@@ -3609,7 +3642,7 @@ def client_template_records(docket_id: str, template: sqlite3.Row) -> Tuple[List
                 allowed_ids = {row["id"] for row in rows
                                 if normalize_label(row["label"]) == normalize_label(field["source_id"])}
             source_labels = {normalize_label(source) for source, target in mappings.items()
-                             if target == field["destination_label"]}
+                             if normalize_label(target) == normalize_label(destination)}
             if field["source_type"] == "group":
                 # A saved group contributes only its first prioritized occurrence to
                 # template output; other members remain intact in Main/Review Metadata.
@@ -3618,7 +3651,7 @@ def client_template_records(docket_id: str, template: sqlite3.Row) -> Tuple[List
                 if primary_record is not None:
                     output.append({
                         "document_name": primary_record["document_name"],
-                        "label": field["destination_label"], "value": primary_record["value"],
+                        "label": destination, "value": primary_record["value"],
                         "confidence_score": int(primary_record["confidence_score"]),
                         "source_label": primary_record["label"], "record_id": primary_record["id"],
                     })
@@ -3629,7 +3662,7 @@ def client_template_records(docket_id: str, template: sqlite3.Row) -> Tuple[List
                         continue
                     output.append({
                         "document_name": record["document_name"],
-                        "label": field["destination_label"], "value": record["value"],
+                        "label": destination, "value": record["value"],
                         "confidence_score": int(record["confidence_score"]),
                         "source_label": record["label"], "record_id": record["id"],
                     })
@@ -3640,12 +3673,33 @@ def client_template_records(docket_id: str, template: sqlite3.Row) -> Tuple[List
                     continue
                 output.append({
                     "document_name": record["document_name"],
-                    "label": field["destination_label"], "value": record["value"],
+                    "label": destination, "value": record["value"],
                     "confidence_score": int(record["confidence_score"]),
                     "source_label": record["label"], "record_id": record["id"],
                 })
                 matched[field["id"]] += 1
-        return output, [row["destination_label"] for row in field_rows if matched[row["id"]] == 0]
+        # A group mapped onto a label that has no template source of its own still needs
+        # to reach the export, using the same "first prioritized occurrence" rule.
+        for group_id, destination in overrides.items():
+            if group_id in field_group_ids:
+                continue
+            primary_record = next((records_by_id[fact_id] for fact_id in membership.get(group_id, [])
+                                   if fact_id in records_by_id), None)
+            if primary_record is None:
+                continue
+            output.append({
+                "document_name": primary_record["document_name"], "label": destination,
+                "value": primary_record["value"],
+                "confidence_score": int(primary_record["confidence_score"]),
+                "source_label": primary_record["label"], "record_id": primary_record["id"],
+            })
+        covered = {normalize_label(record["label"]) for record in output}
+        # `missing` is about exported labels, not about wiring: a template label can be
+        # missing because nothing feeds it, or because its source had no records here.
+        destinations = dict.fromkeys(
+            labels + [row["destination_label"] for row in field_rows] + list(overrides.values())
+        )
+        return output, [label for label in destinations if normalize_label(label) not in covered]
     matched = {label: 0 for label in labels}
     for fact in fetch_facts(docket_id):
         if fact["concept"] == "page_processing_status":
@@ -4584,8 +4638,177 @@ def _render_create(active: sqlite3.Row, metadata: List[dict]) -> None:
         st.rerun()
 
 
+def _template_labels(template: sqlite3.Row) -> List[str]:
+    """This template's destination labels, in the order the template defines."""
+    try:
+        raw = json.loads(template["labels_json"])
+    except (TypeError, ValueError):
+        return []
+    return [str(label) for label in raw] if isinstance(raw, list) else []
+
+
+def _template_apply_board(docket_id: str, template: sqlite3.Row,
+                          records: List[dict]) -> Dict[str, Any]:
+    """Build the Apply board: template labels, the sources feeding them, draggable labels.
+
+    Read-only, and deliberately narrow: the board edits only per-docket state
+    (`label_mappings` and `template_group_mappings`). Sources the template itself defines
+    (`template_fields`) are shown but never changed from here, because templates are
+    workspace-wide.
+
+    Slot rule: one visible pill per template label — the source the user can act on — plus
+    a badge counting every other source that also feeds that label, so nothing is hidden
+    and no mapping is discarded.
+    """
+    labels = _template_labels(template)
+    label_keys = {normalize_label(label) for label in labels}
+    fields = template_field_rows(template["id"])
+    details = mapping_details(docket_id, template["id"])
+    with connect() as connection:
+        overrides = load_group_mappings(connection, docket_id, template["id"])
+        groups = load_groups(connection, docket_id)
+    group_index = {group["id"]: group for group in groups}
+
+    candidates: Dict[str, List[Dict[str, Any]]] = {}
+
+    def add_source(target: object, payload: Dict[str, Any]) -> None:
+        """Collect one source per destination; per-docket sources rank above template ones."""
+        key = normalize_label(target)
+        if key not in label_keys:
+            return
+        bucket = candidates.setdefault(key, [])
+        signature = (payload["source_type"], normalize_label(payload["source_id"]))
+        if any((item["source_type"], normalize_label(item["source_id"])) == signature
+               for item in bucket):
+            return
+        bucket.append(payload)
+
+    for field in fields:
+        if field["source_type"] == "group":
+            if field["source_id"] in overrides:
+                continue      # a per-docket override moved this group to another label
+            group = group_index.get(field["source_id"])
+            add_source(field["destination_label"], {
+                "source_type": "group", "source_id": field["source_id"],
+                "source_label": (group["name"] if group else field["source_name"]) or "Grouped Value",
+                "count": len(group["members"]) if group else 0,
+                "method": "template", "locked": True, "rank": 3,
+            })
+        else:
+            add_source(field["destination_label"], {
+                "source_type": "label", "source_id": field["source_id"],
+                "source_label": field["source_name"] or field["source_id"],
+                "method": "template", "locked": True, "rank": 4,
+            })
+    for group_id, target in overrides.items():
+        group = group_index.get(group_id)
+        if group is None:
+            continue
+        add_source(target, {
+            "source_type": "group", "source_id": group_id, "source_label": group["name"],
+            "count": len(group["members"]), "method": "user-approved", "locked": False, "rank": 1,
+        })
+    for source, info in details.items():
+        add_source(info["target"], {
+            "source_type": "label", "source_id": source, "source_label": source,
+            "method": info["method"], "locked": False, "rank": 2,
+        })
+
+    mappings: Dict[str, Dict[str, Any]] = {}
+    for label in labels:
+        bucket = candidates.get(normalize_label(label))
+        if not bucket:
+            continue
+        ordered = sorted(bucket, key=lambda item: (item["rank"], item["source_label"].casefold()))
+        chosen = {key: value for key, value in ordered[0].items() if key != "rank"}
+        chosen["extras"] = len(ordered) - 1
+        chosen["extra_sources"] = [item["source_label"] for item in ordered[1:]]
+        chosen["target_label"] = label
+        mappings[label] = chosen
+
+    documents: Dict[str, List[Dict[str, Any]]] = {}
+    for record in records:
+        document_id = str(record.get("document_id") or "")
+        key = (f"{record['document_name']} · {document_id[:8]}" if document_id
+               else str(record["document_name"]))
+        documents.setdefault(key, []).append({
+            "id": record["record_id"], "label": record["label"], "value": record["value"],
+            "score": int(record["confidence_score"]), "document": record["document_name"],
+            "document_id": document_id,
+        })
+
+    return {
+        "labels": labels,
+        "mappings": mappings,
+        "documents": documents,
+        "groups": [
+            {"id": group["id"], "name": group["name"], "primary": group["primary_label"],
+             "count": len(group["members"])}
+            for group in groups if group["members"]
+        ],
+    }
+
+
+def _apply_board_target(template: sqlite3.Row, raw_target: object) -> str:
+    """The template's own spelling of a dropped label, or ValueError if it no longer exists."""
+    target = normalize_label(raw_target)
+    for label in _template_labels(template):
+        if normalize_label(label) == target:
+            return label
+    raise ValueError("That template label no longer exists. Refresh the page and try again.")
+
+
+def _apply_board_map(docket_id: str, template: sqlite3.Row, result: Dict[str, Any]) -> str:
+    """Persist one board drop. Returns the message to show."""
+    target = _apply_board_target(template, result.get("target_label"))
+    source_type = str(result.get("source_type") or "")
+    source_id = clean_text(result.get("source_id")).strip()
+    source_label = clean_text(result.get("source_label")).strip() or source_id
+    if source_type == "group":
+        with connect() as connection:
+            group = connection.execute(
+                "SELECT id, name FROM value_groups WHERE id = ?", (source_id,)
+            ).fetchone()
+            if group is None:
+                raise ValueError("That Grouped Value no longer exists. Refresh the page.")
+            # One pill per slot: the drop replaces this docket's previous mapping there.
+            clear_template_target(connection, docket_id, template["id"], target)
+            map_group(connection, docket_id, template["id"], source_id, target)
+        return f"“{group['name']}” now fills “{target}”."
+    if source_type != "label":
+        raise ValueError("Drag a Main Metadata label or a Grouped Value into a slot.")
+    known = {normalize_label(row["label"]) for row in fetch_facts(docket_id)
+             if row["concept"] != "page_processing_status"}
+    if normalize_label(source_label) not in known:
+        raise ValueError("That label is no longer in this docket's Main Metadata. Refresh the page.")
+    with connect() as connection:
+        clear_template_target(connection, docket_id, template["id"], target)
+    save_mapping(docket_id, template["id"], source_label, target, "user-approved")
+    return f"“{source_label}” now fills “{target}”."
+
+
+def _apply_board_unmap(docket_id: str, template: sqlite3.Row, result: Dict[str, Any]) -> str:
+    """Remove one board mapping. Template-owned sources cannot be removed from here."""
+    target = _apply_board_target(template, result.get("target_label"))
+    if str(result.get("source_type") or "") == "group":
+        source_id = clean_text(result.get("source_id")).strip()
+        with connect() as connection:
+            before = load_group_mappings(connection, docket_id, template["id"])
+            if source_id not in before:
+                return ""
+            unmap_group(connection, docket_id, template["id"], source_id)
+        return f"Group mapping for “{target}” removed."
+    source_label = clean_text(result.get("source_label")).strip()
+    delete_mapping(docket_id, template["id"], source_label, target)
+    if normalize_label(source_label) == normalize_label(target):
+        # The Apply tab re-approves namesake labels automatically, so remember the "no"
+        # or the pill would reappear on the next rerun.
+        reject_suggestion(docket_id, template["id"], source_label, target)
+    return f"“{source_label}” is no longer mapped to “{target}”."
+
+
 def _render_apply(active: sqlite3.Row, metadata: List[dict]) -> None:
-    """Apply a saved template. Tabs run in this order: Decided, Suggested, Unmatched."""
+    """Apply a saved template by dragging labels or Grouped Values into its destination labels."""
     docket_id = active["id"]
     templates = list_templates(docket_id)
     if not templates:
@@ -4597,7 +4820,7 @@ def _render_apply(active: sqlite3.Row, metadata: List[dict]) -> None:
                                   key=f"org_apply_pick_{docket_id}")
     template = next(row for row in templates if row["name"] == selected)
     template_id = template["id"]
-    template_labels = json.loads(template["labels_json"])
+    template_labels = _template_labels(template)
     fact_rows = fetch_facts(docket_id)
     document_names = {}
     for fact in fact_rows:
@@ -4615,7 +4838,8 @@ def _render_apply(active: sqlite3.Row, metadata: List[dict]) -> None:
 
     chosen_records = [
         {"document_name": fact["filename"], "label": fact["label"], "value": fact["value"],
-         "confidence_score": int(fact["confidence_score"]), "record_id": fact["id"]}
+         "confidence_score": int(fact["confidence_score"]), "record_id": fact["id"],
+         "document_id": fact["document_id"]}
         for fact in fact_rows if fact["document_id"] in set(chosen)
         and fact["concept"] != "page_processing_status"
     ]
@@ -4626,18 +4850,23 @@ def _render_apply(active: sqlite3.Row, metadata: List[dict]) -> None:
         names = sources_map.get(normalize_label(source), [])
         return ", ".join(names) if names else "—"
 
+    # Exact label matches are approved automatically, exactly as before; the board then
+    # shows the saved state instead of asking the user to repeat the obvious.
     current = approved_mappings(docket_id, template_id)
     current_normalized = {normalize_label(source): target for source, target in current.items()}
     rejected = rejected_suggestions(docket_id, template_id)
     rejected_normalized = {(normalize_label(source), normalize_label(target))
                            for source, target in rejected}
-
     suggested: Dict[str, List[Dict[str, Any]]] = {}
-    unmatched: List[str] = []
     for source in labels:
         exact_target = exact_template_label(source, template_labels)
         if exact_target is not None:
-            if normalize_label(source) not in current_normalized:
+            # A namesake label is approved automatically, unless the user removed that
+            # exact pairing from the board — otherwise pressing × would be undone by
+            # this very rerun.
+            if (normalize_label(source) not in current_normalized
+                    and (normalize_label(source), normalize_label(exact_target))
+                    not in rejected_normalized):
                 save_mapping(docket_id, template_id, source, exact_target, "exact")
             continue
         if normalize_label(source) in current_normalized:
@@ -4646,92 +4875,118 @@ def _render_apply(active: sqlite3.Row, metadata: List[dict]) -> None:
                    if (normalize_label(source), normalize_label(m["label"])) not in rejected_normalized]
         if options:
             suggested[source] = options
-        else:
-            unmatched.append(source)
 
-    details = mapping_details(docket_id, template_id)
-
-    st.info(
-        "**How mapping works:** the left label (**source**) comes from Main Metadata, "
-        "the right label (**target**) is a field in your template. "
-        "The output file uses the target name."
+    st.caption(
+        "Drag a Main Metadata label or a Grouped Value into the slot beside the template label "
+        "it should fill. A slot holds one pill: drop another to replace it, or press × to remove "
+        "it. Pills marked “template” come from the template itself and are changed in Organize → "
+        "Manage template."
     )
 
-    decided_tab, suggested_tab, unmatched_tab = st.tabs([
-        f"Decided ({len(details)})",
-        f"Suggested ({sum(len(v) for v in suggested.values())})",
-        f"Unmatched ({len(unmatched)})",
-    ])
+    if _template_mapping_component is None:
+        st.error(
+            "The drag-and-drop board (template_mapping_component/) is missing next to app.py, so "
+            "mappings cannot be edited visually. Reinstall the app files, or use “Map manually” "
+            "below.", icon="🚫",
+        )
+    else:
+        board = _template_apply_board(docket_id, template, chosen_records)
+        result = _template_mapping_component(
+            labels=board["labels"],
+            mappings=board["mappings"],
+            documents=board["documents"],
+            groups=board["groups"],
+            key=f"tpl_board_{docket_id}_{template_id}",
+        ) or {}
+        action = str(result.get("action") or "")
+        event_id = str(result.get("event_id") or "")
+        event_key = f"tpl_board_event_{docket_id}_{template_id}"
+        if action in {"map", "unmap"} and event_id and st.session_state.get(event_key) != event_id:
+            st.session_state[event_key] = event_id
+            try:
+                message = (_apply_board_map(docket_id, template, result) if action == "map"
+                           else _apply_board_unmap(docket_id, template, result))
+            except ValueError as exc:
+                queue_flash("error", clean_text(exc))
+            except sqlite3.Error as exc:
+                LOG.exception("template mapping action failed for docket %s", docket_id)
+                queue_flash("error", f"Could not save that mapping: {clean_text(exc)[:200]}")
+            else:
+                if message:
+                    queue_flash("success", message)
+            st.rerun()
 
-    with decided_tab:
-        st.subheader("Decided")
-        if not details:
-            st.caption("No mappings yet.")
-        for source, info in sorted(details.items(), key=lambda item: item[0].casefold()):
-            text_col, unmap_col = st.columns([5, 1], vertical_alignment="center")
-            text_col.markdown(
-                f"**{source}**  →  **{info['target']}**  \n"
-                f"<small>from: {esc(from_docs(source))}</small>",
-                unsafe_allow_html=True,
-            )
-            if unmap_col.button("Unmap", key=f"tpl_unmap_{docket_id}_{template_id}_{key_id(source)}",
-                                **stretch()):
-                delete_mapping(docket_id, template_id, source, info["target"])
-                st.rerun()
+    details = mapping_details(docket_id, template_id)
+    if suggested:
+        with st.expander(f"Suggested matches ({sum(len(options) for options in suggested.values())})"):
+            for source, options in suggested.items():
+                for match in options:
+                    target = match["label"]
+                    pid = key_id(f"{source}\u241f{target}")
+                    text_col, approve_col, reject_col = st.columns([4, 1, 1],
+                                                                    vertical_alignment="center")
+                    text_col.markdown(
+                        f"**{source}**  →  **{target}**  ({match['score']:.0f}%)  \n"
+                        f"<small>from: {esc(from_docs(source))}</small>",
+                        unsafe_allow_html=True,
+                    )
+                    if approve_col.button("Approve", key=f"tpl_approve_{docket_id}_{template_id}_{pid}",
+                                          **stretch()):
+                        save_mapping(docket_id, template_id, source, target, "user-approved")
+                        st.rerun()
+                    if reject_col.button("Reject", key=f"tpl_reject_{docket_id}_{template_id}_{pid}",
+                                         **stretch()):
+                        reject_suggestion(docket_id, template_id, source, target)
+                        delete_mapping(docket_id, template_id, source, target)
+                        st.rerun()
 
-    with suggested_tab:
-        st.subheader("Suggested")
-        if not suggested:
-            st.caption("No suggestions.")
-        for source, options in suggested.items():
-            for match in options:
-                target = match["label"]
-                pid = key_id(f"{source}\u241f{target}")
-                text_col, approve_col, reject_col = st.columns([4, 1, 1], vertical_alignment="center")
+    if details:
+        with st.expander(f"All saved mappings ({len(details)})"):
+            st.caption("Every label mapping saved for this docket and template, including any "
+                       "shown as “+N” on the board.")
+            for source, info in sorted(details.items(), key=lambda item: item[0].casefold()):
+                text_col, unmap_col = st.columns([5, 1], vertical_alignment="center")
                 text_col.markdown(
-                    f"**{source}**  →  **{target}**  ({match['score']:.0f}%)  \n"
-                    f"<small>from: {esc(from_docs(source))}</small>",
+                    f"**{source}**  →  **{info['target']}**  \n"
+                    f"<small>from: {esc(from_docs(source))} · {esc(info['method'])}</small>",
                     unsafe_allow_html=True,
                 )
-                if approve_col.button("Approve", key=f"tpl_approve_{docket_id}_{template_id}_{pid}",
-                                      **stretch()):
-                    save_mapping(docket_id, template_id, source, target, "user-approved")
-                    st.rerun()
-                if reject_col.button("Reject", key=f"tpl_reject_{docket_id}_{template_id}_{pid}",
-                                     **stretch()):
-                    reject_suggestion(docket_id, template_id, source, target)
-                    delete_mapping(docket_id, template_id, source, target)
+                if unmap_col.button("Unmap",
+                                    key=f"tpl_unmap_{docket_id}_{template_id}_{key_id(source)}",
+                                    **stretch()):
+                    # Same path as the board's × so both behave identically.
+                    _apply_board_unmap(docket_id, template, {
+                        "target_label": info["target"], "source_type": "label",
+                        "source_id": source, "source_label": source})
                     st.rerun()
 
-    with unmatched_tab:
-        st.subheader("Unmatched")
-        if not unmatched:
-            st.caption("Nothing unmatched.")
-        for source in unmatched:
-            label_col, target_col, map_col, add_col = st.columns([2, 2, 1, 1.5], vertical_alignment="bottom")
+    with st.expander("Map manually (keyboard friendly)"):
+        st.caption("The same result as dragging, without a pointer. Choose the template label "
+                   "each source should fill.")
+        for source in labels:
+            target_now = current_normalized.get(normalize_label(source))
+            label_col, target_col, map_col, add_col = st.columns([2.2, 2, 1, 1.4],
+                                                                 vertical_alignment="bottom")
             label_col.markdown(f"**{source}**  \n<small>from: {esc(from_docs(source))}</small>",
                                unsafe_allow_html=True)
-            occurrences = [record for record in chosen_records
-                           if normalize_label(record["label"]) == normalize_label(source)]
-            with st.expander(f"Inspect {len(occurrences)} occurrence(s) · {source}"):
-                st.dataframe(
-                    [{"Source document": row["document_name"], "Original label": row["label"],
-                      "Value": row["value"], "Confidence score": row["confidence_score"]}
-                     for row in occurrences],
-                    hide_index=True, **stretch(),
-                )
-            target = target_col.selectbox(f"Field for {source}", template_labels,
-                                          key=f"tpl_manual_t_{docket_id}_{template_id}_{key_id(source)}",
-                                          label_visibility="collapsed")
+            default_index = next(
+                (index for index, label in enumerate(template_labels)
+                 if normalize_label(label) == normalize_label(target_now)), 0)
+            target = target_col.selectbox(
+                f"Template label for {source}", template_labels, index=default_index,
+                key=f"tpl_manual_t_{docket_id}_{template_id}_{key_id(source)}",
+                label_visibility="collapsed")
             if map_col.button("Map", key=f"tpl_manual_b_{docket_id}_{template_id}_{key_id(source)}",
                               **stretch()):
                 save_mapping(docket_id, template_id, source, target, "manual")
                 st.rerun()
-            if add_col.button("Add as field", key=f"tpl_add_{docket_id}_{template_id}_{key_id(source)}",
-                              **stretch()):
-                append_template_labels(docket_id, template_id, [source])
-                queue_flash("success", f"“{source}” added to {template['name']}.")
-                st.rerun()
+            if normalize_label(source) not in {normalize_label(label) for label in template_labels}:
+                if add_col.button("Add as field",
+                                  key=f"tpl_add_{docket_id}_{template_id}_{key_id(source)}",
+                                  **stretch()):
+                    append_template_labels(docket_id, template_id, [source])
+                    queue_flash("success", f"“{source}” added to {template['name']}.")
+                    st.rerun()
 
 def _render_manage(active: sqlite3.Row, metadata: List[dict]) -> None:
     """Rename a template, change its fields, or delete it."""
